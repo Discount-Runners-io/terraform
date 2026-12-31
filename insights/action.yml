@@ -1,0 +1,42 @@
+name: DiscountRunners Terraform insights
+description: Send the resource identities in a Terraform plan or state, or a Google Cloud resource listing, to DiscountRunners. Values and secrets never leave the runner.
+inputs:
+  kind:
+    description: "plan (after terraform plan), state (after terraform apply) or inventory (lists a Google Cloud scope; needs gcloud signed in with roles/cloudasset.viewer)"
+    required: true
+  scope:
+    description: For kind inventory, projects/ID, folders/ID or organizations/ID
+    default: ""
+  plan-file:
+    description: Saved plan file, for kind plan
+    default: tfplan
+  working-directory:
+    description: Directory Terraform was initialised in
+    default: .
+  workspace:
+    description: Terraform workspace name
+    default: default
+  engine:
+    description: terraform or tofu
+    default: terraform
+  insights:
+    description: Set to false to send nothing
+    default: "true"
+  endpoint:
+    description: Upload address
+    default: https://api.discountrunners.io/v1/terraform/snapshots
+runs:
+  using: composite
+  steps:
+    - if: inputs.insights == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        TFI_KIND: ${{ inputs.kind }}
+        TFI_PLAN: ${{ inputs.plan-file }}
+        TFI_DIR: ${{ inputs.working-directory }}
+        TFI_WORKSPACE: ${{ inputs.workspace }}
+        TFI_ENGINE: ${{ inputs.engine }}
+        TFI_ENDPOINT: ${{ inputs.endpoint }}
+        TFI_SCOPE: ${{ inputs.scope }}
+      run: python3 "$GITHUB_ACTION_PATH/collect.py"

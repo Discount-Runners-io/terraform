@@ -1,0 +1,430 @@
+name: Terraform
+
+# Plans on DiscountRunners' normal runners and applies only on an on-demand runner, which is
+# never reclaimed mid-run. An apply that fails is never retried here: plan again first.
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory holding the root module.
+        type: string
+        default: "."
+      workspace:
+        description: Terraform workspace to select.
+        type: string
+        default: default
+      engine:
+        description: terraform or tofu.
+        type: string
+        default: terraform
+      version:
+        description: CLI version or constraint, for example 1.14.3 or ~1.14.0. Pin it.
+        type: string
+        default: latest
+      mode:
+        description: >-
+          auto plans on pull requests and plans then applies on a push to the default branch;
+          plan only plans; drift plans and reports changes made outside Terraform.
+        type: string
+        default: auto
+      size:
+        description: Runner size for plans, for example discountrunners-2vcpu.
+        type: string
+        default: discountrunners-2vcpu
+      apply-size:
+        description: Runner size for applies. /ondemand is added to it; do not add it yourself.
+        type: string
+        default: discountrunners-2vcpu
+      environment:
+        description: GitHub environment the apply job runs in, to require an approval.
+        type: string
+        default: ""
+      comment:
+        description: Post the plan on the pull request.
+        type: boolean
+        default: true
+      insights:
+        description: Send resource addresses and types (never values) to DiscountRunners insights.
+        type: boolean
+        default: true
+      fail-on-drift:
+        description: In drift mode, fail the job when the plan has changes.
+        type: boolean
+        default: false
+      init-args:
+        description: Extra arguments for init, for example -backend-config=prod.hcl.
+        type: string
+        default: ""
+      plan-args:
+        description: Extra arguments for plan, for example -var-file=prod.tfvars.
+        type: string
+        default: ""
+      aws-role-arn:
+        description: AWS role the plan assumes through GitHub OIDC.
+        type: string
+        default: ""
+      aws-apply-role-arn:
+        description: AWS role the apply assumes; defaults to aws-role-arn.
+        type: string
+        default: ""
+      aws-region:
+        type: string
+        default: us-east-1
+      gcp-workload-identity-provider:
+        description: Full name of the GCP workload identity provider.
+        type: string
+        default: ""
+      gcp-service-account:
+        description: GCP service account the plan impersonates.
+        type: string
+        default: ""
+      gcp-apply-service-account:
+        description: GCP service account the apply impersonates; defaults to gcp-service-account.
+        type: string
+        default: ""
+      azure-client-id:
+        description: Azure app (client) id the plan signs in as through GitHub OIDC.
+        type: string
+        default: ""
+      azure-apply-client-id:
+        description: Azure app (client) id the apply signs in as; defaults to azure-client-id.
+        type: string
+        default: ""
+      azure-tenant-id:
+        type: string
+        default: ""
+      azure-subscription-id:
+        type: string
+        default: ""
+    secrets:
+      env:
+        description: Optional KEY=VALUE lines exported to both jobs, for example TF_VAR_ values.
+        required: false
+    outputs:
+      has-changes:
+        description: "true when the plan had changes."
+        value: ${{ jobs.plan.outputs.has-changes }}
+
+permissions:
+  contents: read
+
+env:
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ${{ inputs.size }}
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    outputs:
+      has-changes: ${{ steps.plan.outputs.has-changes }}
+      apply: ${{ steps.decide.outputs.apply }}
+      artifact: ${{ steps.decide.outputs.artifact }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check inputs
+        working-directory: .
+        env:
+          ENGINE: ${{ inputs.engine }}
+          MODE: ${{ inputs.mode }}
+          APPLY_SIZE: ${{ inputs.apply-size }}
+        run: |
+          case "$ENGINE" in terraform|tofu) ;; *) echo "::error::engine must be terraform or tofu"; exit 1 ;; esac
+          case "$MODE" in auto|plan|drift) ;; *) echo "::error::mode must be auto, plan or drift"; exit 1 ;; esac
+          case "$APPLY_SIZE" in
+            discountrunners-*/*|*ondemand*) echo "::error::apply-size takes a size only, such as discountrunners-2vcpu; the workflow adds /ondemand"; exit 1 ;;
+            discountrunners-*) ;;
+            *) echo "::error::apply-size must be a DiscountRunners size"; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: AWS credentials
+        if: inputs.aws-role-arn != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: GCP credentials
+        if: inputs.gcp-workload-identity-provider != ''
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ inputs.gcp-workload-identity-provider }}
+          service_account: ${{ inputs.gcp-service-account }}
+
+      - name: Azure credentials
+        if: inputs.azure-client-id != ''
+        working-directory: .
+        env:
+          CLIENT_ID: ${{ inputs.azure-client-id }}
+          TENANT_ID: ${{ inputs.azure-tenant-id }}
+          SUBSCRIPTION_ID: ${{ inputs.azure-subscription-id }}
+        run: |
+          {
+            echo "ARM_USE_OIDC=true"
+            echo "ARM_CLIENT_ID=$CLIENT_ID"
+            echo "ARM_TENANT_ID=$TENANT_ID"
+            echo "ARM_SUBSCRIPTION_ID=$SUBSCRIPTION_ID"
+          } >> "$GITHUB_ENV"
+
+      - name: Extra environment
+        working-directory: .
+        env:
+          LINES: ${{ secrets.env }}
+        run: |
+          [ -n "$LINES" ] || exit 0
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            case "$line" in *=*) ;; *) echo "::error::env lines must be KEY=VALUE"; exit 1 ;; esac
+            echo "::add-mask::${line#*=}"
+            echo "$line" >> "$GITHUB_ENV"
+          done <<< "$LINES"
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: inputs.engine == 'terraform'
+        with:
+          terraform_version: ${{ inputs.version }}
+          terraform_wrapper: false
+
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: inputs.engine == 'tofu'
+        with:
+          tofu_version: ${{ inputs.version }}
+          tofu_wrapper: false
+
+      - name: Init
+        env:
+          TF: ${{ inputs.engine }}
+          WORKSPACE: ${{ inputs.workspace }}
+          INIT_ARGS: ${{ inputs.init-args }}
+        run: |
+          # shellcheck disable=SC2086
+          "$TF" init -lock-timeout=5m $INIT_ARGS
+          [ "$WORKSPACE" = default ] || "$TF" workspace select -or-create "$WORKSPACE"
+
+      - name: Plan
+        id: plan
+        env:
+          TF: ${{ inputs.engine }}
+          PLAN_ARGS: ${{ inputs.plan-args }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          refresh=""
+          [ "$MODE" = drift ] && refresh="-refresh-only"
+          set +e
+          # shellcheck disable=SC2086
+          "$TF" plan -lock-timeout=5m -detailed-exitcode -no-color -out=tfplan $refresh $PLAN_ARGS \
+            > plan.log 2>&1
+          code=$?
+          set -e
+          cat plan.log
+          case $code in
+            0) echo "has-changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "has-changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$code" ;;
+          esac
+          "$TF" show -no-color tfplan > plan.txt
+
+      - name: Summary
+        env:
+          CHANGES: ${{ steps.plan.outputs.has-changes }}
+          MODE: ${{ inputs.mode }}
+          DIR: ${{ inputs.working-directory }}
+        run: |
+          {
+            if [ "$MODE" = drift ] && [ "$CHANGES" = true ]; then
+              echo "### Drift in \`$DIR\`: resources changed outside Terraform"
+            else
+              echo "### Plan for \`$DIR\`"
+            fi
+            echo '```'
+            head -c 60000 plan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$MODE" = drift ] && [ "$CHANGES" = true ]; then
+            echo "::warning::Drift found in $DIR"
+          fi
+
+      - name: Comment on the pull request
+        if: github.event_name == 'pull_request' && inputs.comment && inputs.mode != 'drift'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DIR: ${{ inputs.working-directory }}
+          WORKSPACE: ${{ inputs.workspace }}
+        with:
+          script: |
+            const fs = require("fs");
+            const path = require("path");
+            const dir = process.env.DIR, ws = process.env.WORKSPACE;
+            let text = fs.readFileSync(path.join(dir, "plan.txt"), "utf8");
+            if (text.length > 60000) text = text.slice(0, 60000) + "\n… cut; the full plan is in the job summary.";
+            const marker = `<!-- discountrunners-terraform:${dir}:${ws} -->`;
+            const body = `${marker}\n#### Terraform plan: \`${dir}\`${ws === "default" ? "" : ` (${ws})`}\n` +
+              "```\n" + text + "\n```\n" +
+              `[Run](${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId})`;
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments,
+              { ...context.repo, issue_number, per_page: 100 });
+            const old = comments.find(c => c.body && c.body.startsWith(marker));
+            if (old) await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
+            else await github.rest.issues.createComment({ ...context.repo, issue_number, body });
+
+      - name: Insights
+        if: inputs.insights
+        continue-on-error: true
+        uses: Discount-Runners-io/terraform/insights@v1
+        with:
+          kind: plan
+          engine: ${{ inputs.engine }}
+          working-directory: ${{ inputs.working-directory }}
+          workspace: ${{ inputs.workspace }}
+          plan-file: tfplan
+
+      - name: Decide whether to apply
+        id: decide
+        env:
+          MODE: ${{ inputs.mode }}
+          CHANGES: ${{ steps.plan.outputs.has-changes }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+          FAIL_ON_DRIFT: ${{ inputs.fail-on-drift }}
+          KEY: ${{ inputs.working-directory }}:${{ inputs.workspace }}
+          ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          echo "artifact=tfplan-$(printf '%s' "$KEY" | sha256sum | cut -c1-16)-$ATTEMPT" >> "$GITHUB_OUTPUT"
+          apply=false
+          if [ "$MODE" = auto ] && [ "$CHANGES" = true ] && [ "$EVENT" = push ] && [ "$REF" = "$DEFAULT_REF" ]; then
+            apply=true
+          fi
+          echo "apply=$apply" >> "$GITHUB_OUTPUT"
+          if [ "$MODE" = drift ] && [ "$CHANGES" = true ] && [ "$FAIL_ON_DRIFT" = true ]; then
+            exit 1
+          fi
+
+      # The saved plan holds variable and attribute values in plain text: keep it one day.
+      - name: Keep the plan for the apply
+        if: steps.decide.outputs.apply == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.decide.outputs.artifact }}
+          path: ${{ inputs.working-directory }}/tfplan
+          retention-days: 1
+          if-no-files-found: error
+
+  apply:
+    name: Apply
+    needs: plan
+    if: needs.plan.outputs.apply == 'true'
+    # On demand only: an apply cut off part-way can leave resources outside state and a stuck lock.
+    runs-on: ${{ inputs.apply-size }}/ondemand
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: terraform-apply-${{ github.repository }}-${{ inputs.working-directory }}-${{ inputs.workspace }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: AWS credentials
+        if: inputs.aws-role-arn != ''
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws-apply-role-arn || inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: GCP credentials
+        if: inputs.gcp-workload-identity-provider != ''
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ inputs.gcp-workload-identity-provider }}
+          service_account: ${{ inputs.gcp-apply-service-account || inputs.gcp-service-account }}
+
+      - name: Azure credentials
+        if: inputs.azure-client-id != ''
+        working-directory: .
+        env:
+          CLIENT_ID: ${{ inputs.azure-apply-client-id || inputs.azure-client-id }}
+          TENANT_ID: ${{ inputs.azure-tenant-id }}
+          SUBSCRIPTION_ID: ${{ inputs.azure-subscription-id }}
+        run: |
+          {
+            echo "ARM_USE_OIDC=true"
+            echo "ARM_CLIENT_ID=$CLIENT_ID"
+            echo "ARM_TENANT_ID=$TENANT_ID"
+            echo "ARM_SUBSCRIPTION_ID=$SUBSCRIPTION_ID"
+          } >> "$GITHUB_ENV"
+
+      - name: Extra environment
+        working-directory: .
+        env:
+          LINES: ${{ secrets.env }}
+        run: |
+          [ -n "$LINES" ] || exit 0
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            echo "::add-mask::${line#*=}"
+            echo "$line" >> "$GITHUB_ENV"
+          done <<< "$LINES"
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        if: inputs.engine == 'terraform'
+        with:
+          terraform_version: ${{ inputs.version }}
+          terraform_wrapper: false
+
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+        if: inputs.engine == 'tofu'
+        with:
+          tofu_version: ${{ inputs.version }}
+          tofu_wrapper: false
+
+      - name: Init
+        env:
+          TF: ${{ inputs.engine }}
+          WORKSPACE: ${{ inputs.workspace }}
+          INIT_ARGS: ${{ inputs.init-args }}
+        run: |
+          # shellcheck disable=SC2086
+          "$TF" init -lock-timeout=5m $INIT_ARGS
+          [ "$WORKSPACE" = default ] || "$TF" workspace select "$WORKSPACE"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.plan.outputs.artifact }}
+          path: ${{ inputs.working-directory }}
+
+      # A saved plan applies only to the state it was made from, so a re-run after a partial
+      # apply is refused as stale instead of applying twice.
+      - name: Apply the saved plan
+        env:
+          TF: ${{ inputs.engine }}
+        run: |
+          "$TF" show -no-color tfplan
+          "$TF" apply -lock-timeout=5m -no-color tfplan
+
+      - name: Insights
+        if: inputs.insights
+        continue-on-error: true
+        uses: Discount-Runners-io/terraform/insights@v1
+        with:
+          kind: state
+          engine: ${{ inputs.engine }}
+          working-directory: ${{ inputs.working-directory }}
+          workspace: ${{ inputs.workspace }}
